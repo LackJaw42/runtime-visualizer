@@ -1,0 +1,9 @@
+[package]
+name = "runtime-visualizer"
+version = "1.0.0"
+edition = "2021"
+description = "Runtime call tracer and visualizer abstraction layer for Rust"
+readme = "README.md"
+repository = "https://github.com/LackJaw42/runtime-visualizer"
+
+[dependencies]

@@ -1,0 +1,50 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Node.js
+node_modules/
+package-lock.json
+npm-debug.log*
+
+# Compiled binaries & build artifacts
+*.exe
+*.out
+*.o
+*.obj
+*.so
+*.dll
+*.dylib
+*.pdb
+*.dSYM/
+build/
+dist/
+target/
+Cargo.lock
+
+# Traces, tests & local toolchains
+*.jsonl
+.tools/
+colors.json
+tests/
+
+# OS & Editors
+.DS_Store
+Thumbs.db
+Desktop.ini
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.agents/
+.aws/
+.codex/

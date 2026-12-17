@@ -1,0 +1,272 @@
+#!/usr/bin/env python3
+"""Local runtime visualizer."""
+import argparse
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+BASE = Path(__file__).resolve().parent / 'runtime'
+sys.path.insert(0, str(BASE))
+import colors
+import native
+LANG = {**native.LANG, '.py':'Python', '.js':'JavaScript', '.mjs':'JavaScript', '.cjs':'JavaScript', '.ts':'TypeScript', '.mts':'TypeScript', '.cts':'TypeScript'}
+
+
+class EventBuffer:
+    """Fixed-capacity ring buffer storing raw UTF-8 JSON event strings with O(1) slicing."""
+    __slots__ = ('cap', 'buf', 'head', 'size', 'total')
+
+    def __init__(self, capacity=50000):
+        self.cap = capacity
+        self.buf = [None] * capacity
+        self.head = 0
+        self.size = 0
+        self.total = 0
+
+    def append(self, raw_line):
+        text = raw_line.decode('utf8') if isinstance(raw_line, (bytes, bytearray)) else raw_line
+        text = text.rstrip('\r\n')
+        if not text:
+            return
+        idx = (self.head + self.size) % self.cap
+        self.buf[idx] = text
+        if self.size < self.cap:
+            self.size += 1
+        else:
+            self.head = (self.head + 1) % self.cap
+        self.total += 1
+
+    def extend_lines(self, lines):
+        buf = self.buf
+        cap = self.cap
+        head = self.head
+        size = self.size
+        total = self.total
+        for raw in lines:
+            if not raw:
+                continue
+            text = raw.decode('utf8') if isinstance(raw, (bytes, bytearray)) else raw
+            if text.endswith('\r'):
+                text = text[:-1]
+            if not text:
+                continue
+            idx = (head + size) % cap
+            buf[idx] = text
+            if size < cap:
+                size += 1
+            else:
+                head = (head + 1) % cap
+            total += 1
+        self.head = head
+        self.size = size
+        self.total = total
+
+    def snapshot_json(self, start, meta_prefix):
+        end = self.total
+        first = max(end - self.size, min(start, end))
+        count = min(end - first, 3000)
+        if count <= 0:
+            joined = ''
+        else:
+            offset = first - (end - self.size)
+            pos = (self.head + offset) % self.cap
+            tail = self.cap - pos
+            if count <= tail:
+                batch = self.buf[pos:pos + count]
+            else:
+                batch = self.buf[pos:] + self.buf[:count - tail]
+            joined = ','.join(batch)
+        return f'{meta_prefix[:-1]},"total":{end},"first":{first},"events":[{joined}]}}'
+
+
+def main():
+    parser = argparse.ArgumentParser(description='Inspect a running program in a desktop window.')
+    parser.add_argument('--no-ui', action='store_true', help='run without opening the desktop window (for recording)')
+    parser.add_argument('--exit', action='store_true', help='close the window when the program exits')
+    parser.add_argument('--record', type=Path, help='save the event stream as JSON lines')
+    parser.add_argument('--root', type=Path, help='trace sources under this directory (default: entry directory)')
+    parser.add_argument('program', type=Path)
+    parser.add_argument('args', nargs=argparse.REMAINDER)
+    opts = parser.parse_args()
+    path = opts.program.resolve()
+    lang = 'Rust' if path.name == 'Cargo.toml' else LANG.get(path.suffix)
+    if not lang or not path.is_file():
+        parser.error('expected an existing Python, JavaScript, TypeScript, Rust, C++, Go file or Cargo.toml')
+    root = opts.root.resolve() if opts.root else path.parent
+    if not path.is_relative_to(root) or not root.is_dir():
+        parser.error('entry file must be inside --root')
+    desktop_mode = not opts.no_ui
+    target_python = os.environ.pop('RV_TARGET_PYTHON', sys.executable)
+    if desktop_mode:
+        try:
+            from desktop import Desktop
+        except (ImportError, ValueError):
+            # Virtual environments often cannot see the system GTK bindings.
+            system = Path('/usr/bin/python3')
+            if os.name != 'nt' and system.exists() and Path(sys.executable) != system:
+                os.execve(system, [str(system), *sys.argv], dict(os.environ, RV_TARGET_PYTHON=target_python))
+            if os.name == 'nt':
+                parser.error('Desktop mode requires pywebview (pip install pywebview).')
+            parser.error('Desktop mode requires Python GI, GTK 3 and WebKitGTK 4.1 (or pywebview).')
+    if path.suffix in native.LANG or path.name == 'Cargo.toml':
+        with tempfile.TemporaryDirectory(prefix='visualizer-') as folder:
+            try:
+                cmd = native.build(path, lang, Path(folder), root)
+            except subprocess.CalledProcessError as error:
+                return error.returncode
+            except (OSError, RuntimeError) as error:
+                parser.error(str(error))
+            return visualize(parser, opts, path, root, lang, cmd, desktop_mode, Desktop if desktop_mode else None)
+    if lang in ('JavaScript', 'TypeScript') and not shutil.which('node'):
+        parser.error(f'{lang} support requires node on PATH')
+    cmd = [target_python, str(BASE/'trace.py')] if lang == 'Python' else ['node','--require',str(BASE/'hook.cjs')]
+    return visualize(parser, opts, path, root, lang, [*cmd,str(path)], desktop_mode, Desktop if desktop_mode else None)
+
+
+def visualize(parser, opts, path, root, lang, cmd, desktop_mode, Desktop):
+    events = EventBuffer(50000)
+    lock = threading.Lock()
+    color_store = colors.ColorStore(str(path))
+    info = dict(file=path.name, lang=lang, code=None, colors=color_store.state())
+    meta_json = [json.dumps(info, separators=(',', ':'))]
+    page = (BASE/'index.html').read_bytes().replace(b'/* graph.js */', (BASE/'graph.js').read_bytes())
+
+    def refresh_meta():
+        meta_json[0] = json.dumps(info, separators=(',', ':'))
+
+    def update_colors(payload):
+        with lock:
+            state = color_store.update(payload)
+            info['colors'] = state
+            refresh_meta()
+            return state
+
+    def snapshot(start):
+        with lock:
+            return events.snapshot_json(start, meta_json[0])
+
+    if desktop_mode:
+        try:
+            desktop = Desktop(path.name, page, snapshot, update_colors)
+        except RuntimeError as error:
+            parser.error(f'{error}. Use --no-ui to run without a window.')
+    record = opts.record.open('xb', buffering=65536) if opts.record else None
+    use_file = os.name == 'nt' or os.environ.get('RV_TRANSPORT') == 'file'
+    env = dict(os.environ, RV_ROOT=str(root))
+    if lang in ('JavaScript', 'TypeScript') and Path('/usr/share/nodejs').is_dir():
+        existing = env.get('NODE_PATH', '')
+        parts = [p for p in existing.split(os.pathsep) if p]
+        if '/usr/share/nodejs' not in parts:
+            parts.append('/usr/share/nodejs')
+            env['NODE_PATH'] = os.pathsep.join(parts)
+    if lang in native.LANG.values():
+        env['RV_LANGUAGE'] = lang
+    trace_tmp = None
+    if use_file:
+        trace_tmp = tempfile.TemporaryDirectory(prefix='visualizer-events-')
+        trace_path = Path(trace_tmp.name) / 'events.jsonl'
+        trace_path.touch()
+        env['RV_FILE'] = str(trace_path)
+        env.pop('RV_FD', None)
+        child = subprocess.Popen([*cmd, *opts.args], env=env)
+    else:
+        reader, writer = os.pipe()
+        env['RV_FD'] = str(writer)
+        env.pop('RV_FILE', None)
+        try:
+            child = subprocess.Popen([*cmd, *opts.args], env=env, pass_fds=(writer,))
+        finally:
+            os.close(writer)
+
+    def ingest_chunk(lines, raw_bytes):
+        with lock:
+            events.extend_lines(lines)
+        if record:
+            record.write(raw_bytes)
+            record.flush()
+
+    def collect():
+        buf = b''
+        if use_file:
+            try:
+                with trace_path.open('rb') as stream:
+                    while True:
+                        chunk = stream.read(65536)
+                        if chunk:
+                            buf += chunk
+                            cut = buf.rfind(b'\n')
+                            if cut >= 0:
+                                ready, buf = buf[:cut + 1], buf[cut + 1:]
+                                ingest_chunk(ready.split(b'\n'), ready)
+                        elif child.poll() is not None:
+                            if buf.strip():
+                                ingest_chunk([buf], buf + b'\n')
+                            break
+                        else:
+                            time.sleep(0.02)
+            finally:
+                trace_tmp.cleanup()
+        else:
+            try:
+                while True:
+                    chunk = os.read(reader, 65536)
+                    if not chunk:
+                        if buf.strip():
+                            ingest_chunk([buf], buf + b'\n')
+                        break
+                    buf += chunk
+                    cut = buf.rfind(b'\n')
+                    if cut >= 0:
+                        ready, buf = buf[:cut + 1], buf[cut + 1:]
+                        ingest_chunk(ready.split(b'\n'), ready)
+            finally:
+                os.close(reader)
+
+    worker = threading.Thread(target=collect, daemon=True)
+    worker.start()
+
+    def finished():
+        if info['code'] is not None:
+            return True
+        code = child.poll()
+        if code is None or worker.is_alive():
+            return False
+        if record:
+            record.close()
+        with lock:
+            info['code'] = code
+            refresh_meta()
+        return True
+
+    try:
+        if desktop_mode:
+            desktop.run(finished, opts.exit)
+            if child.poll() is None:
+                print('Window closed. Program still running. Ctrl+C to interrupt.', file=sys.stderr)
+        code = child.wait()
+        worker.join()
+        finished()
+        if desktop_mode and desktop.failed_view and code == 0:
+            code = 1
+    except KeyboardInterrupt:
+        if child.poll() is None:
+            child.terminate()
+            try:
+                child.wait(2)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait()
+        worker.join(timeout=2)
+        if record and not worker.is_alive():
+            record.close()
+        code = child.returncode
+    return code if (os.name == 'nt' or code >= 0) else 128-code
+
+if __name__ == '__main__':
+    sys.exit(main())
