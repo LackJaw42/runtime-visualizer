@@ -6,9 +6,19 @@ const {pathToFileURL} = require('node:url')
 const {inspect} = require('node:util')
 const {included,transform} = require('./transform.cjs')
 const fd = process.env.RV_FILE ? fs.openSync(process.env.RV_FILE, 'a') : Number(process.env.RV_FD)
+const maxDepth = Number(process.env.RV_MAX_DEPTH || 0)
+const excludes = (process.env.RV_EXCLUDE || '').split('\n').filter(Boolean)
 delete process.env.RV_FD
 delete process.env.RV_FILE
+delete process.env.RV_MAX_DEPTH
+delete process.env.RV_EXCLUDE
 const context = new AsyncLocalStorage()
+function excluded(name, file) {
+  for (let i = 0; i < excludes.length; i++) {
+    if (name.includes(excludes[i]) || file.includes(excludes[i])) return true
+  }
+  return false
+}
 const start = process.hrtime.bigint()
 let seq = 0
 let outBuf = ''
@@ -60,12 +70,18 @@ function snapshot(args,obj) {
 }
 
 function begin(name,file,line,args,obj,kind) {
-  const id = ++seq, parent = context.getStore(), before = snapshot(args,obj)
-  send({id,parent:parent||0,name,file,line,kind,args:before}, id <= 16)
-  return {id,parent,before,args,obj,error:false,result:undefined}
+  const prev = context.getStore()
+  const depth = (prev ? prev.depth : 0) + 1
+  if ((maxDepth && depth > maxDepth) || (excludes.length && excluded(name, file))) {
+    return {skip:true,parent:prev,depth}
+  }
+  const id = ++seq, parentId = prev ? prev.id : 0, before = snapshot(args,obj)
+  send({id,parent:parentId,name,file,line,kind,args:before}, id <= 16)
+  return {skip:false,id,parent:prev,depth,before,args,obj,error:false,result:undefined}
 }
 
 function finish(s) {
+  if (s.skip) return
   const after = snapshot(s.args, s.obj), before = s.before
   const changes = Object.create(null)
   for (const k in after) {
@@ -78,13 +94,14 @@ function finish(s) {
 }
 
 globalThis.__runtimeVisualizer = {
-  enter(...args){const s=begin(...args);context.enterWith(s.id);return s},
-  value(s,v){s.result=v;return v},
-  fail(s,e){s.error=true;s.result=e},
-  leave(s){context.enterWith(s.parent);finish(s)},
+  enter(...args){const s=begin(...args);if(!s.skip)context.enterWith({id:s.id,depth:s.depth});return s},
+  value(s,v){if(!s.skip)s.result=v;return v},
+  fail(s,e){if(!s.skip){s.error=true;s.result=e}},
+  leave(s){if(!s.skip){context.enterWith(s.parent);finish(s)}},
   asyncCall(name,file,line,args,obj,kind,fn){
     const s=begin(name,file,line,args,obj,kind)
-    return context.run(s.id,async()=>{
+    if (s.skip) return fn()
+    return context.run({id:s.id,depth:s.depth},async()=>{
       try {return s.result=await fn()}
       catch(e){s.result=e;s.error=true;throw e}
       finally {finish(s)}

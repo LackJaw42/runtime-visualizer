@@ -66,19 +66,22 @@ def build(path, lang, folder, root):
         subprocess.run([go,'build','-o',exe,str(copy),str(folder/'trace.go')],cwd=path.parent,env=env,check=True)
         return [exe]
 
-    if not shutil.which('gdb') or not shutil.which('nm'):
+    uses_cpp_header = lang == 'C++' and 'runtime_visualizer.hpp' in path.read_text(encoding='utf8', errors='ignore')
+    if not uses_cpp_header and (not shutil.which('gdb') or not shutil.which('nm')):
         raise RuntimeError('Rust and C++ tracing requires GDB with Python support and nm')
     if lang == 'Rust':
         cmd = ['rustc','--edition=2021','-g','-C','opt-level=0']
         if os.name != 'nt':
             cmd += ['-C','relocation-model=static']
     else:
-        cmd = [os.environ.get('CXX','g++'),'-std=c++20','-g','-O0','-fno-inline','-pthread']
+        cmd = [os.environ.get('CXX','g++'),'-std=c++20','-g','-O0','-fno-inline','-pthread','-I',str(BASE.parent/'include')]
         if os.name != 'nt':
             cmd.append('-no-pie')
     if not shutil.which(cmd[0]):
         raise RuntimeError(f'{lang} support requires {cmd[0]} on PATH')
     subprocess.run([*cmd,str(path),'-o',exe],check=True)
+    if uses_cpp_header:
+        return [exe]
     # GDB opens the executable with auto-loaded project scripts disabled.
     return ['gdb','-nx','-q','-batch','-iex','set auto-load off',
             '-iex','set logging file '+os.devnull,'-iex','set logging redirect on','-iex','set logging enabled on',

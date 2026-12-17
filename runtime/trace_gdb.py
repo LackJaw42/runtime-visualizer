@@ -15,6 +15,8 @@ os.set_inheritable(fd, False)
 root = os.path.abspath(os.environ.pop('RV_ROOT'))
 root_norm = os.path.normcase(root).rstrip(os.sep) + os.sep
 rust = os.environ.pop('RV_LANGUAGE') == 'Rust'
+max_depth = int(os.environ.pop('RV_MAX_DEPTH', '0') or '0')
+excludes = tuple(p for p in os.environ.pop('RV_EXCLUDE', '').splitlines() if p)
 ids = itertools.count(1)
 stacks = {}
 start = time.monotonic_ns()
@@ -116,6 +118,8 @@ class Entry(gdb.Breakpoint):
     def enter(self):
         frame = gdb.newest_frame()
         stack = stacks.setdefault(gdb.selected_thread().global_num, [])
+        if max_depth and len(stack) + 1 > max_depth:
+            return
         ident = next(ids)
         args, watched = {}, {}
         if self._arg_syms is None:
@@ -171,8 +175,11 @@ def install():
         name = block.function.name
         if name.startswith(('_GLOBAL__','__static_initialization','std::','core::','alloc::')):
             continue
+        rel = os.path.relpath(file, root).replace('\\', '/')
+        if excludes and any(p in name or p in rel for p in excludes):
+            continue
         try:
-            Entry(block.function,os.path.relpath(file,root).replace('\\','/'))
+            Entry(block.function, rel)
             installed.add(address)
         except gdb.error:
             continue

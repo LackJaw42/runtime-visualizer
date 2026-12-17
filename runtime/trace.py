@@ -31,6 +31,8 @@ _SKIP_PARTS = frozenset(('.venv', 'venv', 'site-packages', 'node_modules'))
 _SKIP_NAMES = frozenset(('<listcomp>', '<dictcomp>', '<setcomp>', '<genexpr>'))
 _file_cache = {}
 _code_cache = {}
+_max_depth = int(os.environ.pop('RV_MAX_DEPTH', '0') or '0')
+_excludes = tuple(p for p in os.environ.pop('RV_EXCLUDE', '').splitlines() if p)
 
 
 def _flush_unlocked():
@@ -115,7 +117,7 @@ def local(frame, event, value):
     if event == 'exception':
         active[frame][3] = value[0].__name__
     elif event == 'return':
-        ident, args, before, exception = active.pop(frame)
+        ident, args, before, exception, _ = active.pop(frame)
         try:
             after = snapshot(args) if args else {}
             if before == after:
@@ -157,6 +159,9 @@ def _resolve_code(code):
         kind = 'class'
     elif '.' in code.co_qualname and not code.co_qualname.endswith('.<locals>.' + code.co_name):
         kind = 'method'
+    if _excludes and any(p in name or p in relative for p in _excludes):
+        _code_cache[code] = None
+        return None
     meta = (name, kind, relative, code.co_firstlineno, arg_names)
     _code_cache[code] = meta
     return meta
@@ -175,6 +180,9 @@ def trace(frame, event, value):
     parent = frame.f_back
     while parent and parent not in active:
         parent = parent.f_back
+    depth = active[parent][4] + 1 if parent else 1
+    if _max_depth and depth > _max_depth:
+        return
     ident = next(ids)
     if arg_names:
         flocals = frame.f_locals
@@ -186,7 +194,7 @@ def trace(frame, event, value):
     else:
         args = {}
         before = {}
-    active[frame] = [ident, args, before, 'Exception']
+    active[frame] = [ident, args, before, 'Exception', depth]
     send({
         'id': ident,
         'parent': active[parent][0] if parent else 0,

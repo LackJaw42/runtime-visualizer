@@ -22,7 +22,7 @@ except (ImportError, ValueError):
 
 if _BACKEND == 'gtk':
     class Desktop:
-        def __init__(self, filename, page, snapshot, update_colors=None):
+        def __init__(self, filename, page, snapshot, update_colors=None, read_source=None):
             GLib.set_prgname('runtime-visualizer')
             GLib.set_application_name('Runtime Visualizer')
             if not Gtk.init_check()[0]:
@@ -53,11 +53,20 @@ if _BACKEND == 'gtk':
                 reply.return_value(value)
                 return True
 
+            def fetch_source(manager, message, reply):
+                data = json.loads(message.to_string()) if message.is_string() else {}
+                result = read_source(data.get('file', ''), data.get('line', 0)) if read_source else {}
+                value = JavaScriptCore.Value.new_string(message.get_context(), json.dumps(result))
+                reply.return_value(value)
+                return True
+
             manager = self.view.get_user_content_manager()
             manager.connect('script-message-with-reply-received::trace', request)
             manager.register_script_message_handler_with_reply('trace', None)
             manager.connect('script-message-with-reply-received::colors', save_colors)
             manager.register_script_message_handler_with_reply('colors', None)
+            manager.connect('script-message-with-reply-received::source', fetch_source)
+            manager.register_script_message_handler_with_reply('source', None)
             self.view.load_html(page.decode('utf8'), None)
 
         def failed(self, view, reason):
@@ -92,7 +101,7 @@ if _BACKEND == 'gtk':
                 raise KeyboardInterrupt
 else:
     class Desktop:
-        def __init__(self, filename, page, snapshot, update_colors=None):
+        def __init__(self, filename, page, snapshot, update_colors=None, read_source=None):
             self.failed_view = False
             self._html = page.decode('utf8')
             self._title = f'{filename} — Runtime Visualizer'
@@ -105,6 +114,11 @@ else:
                 def colors(self, raw):
                     data = json.loads(raw) if isinstance(raw, str) else (raw or {})
                     return json.dumps(update_colors(data) if update_colors else {})
+
+                def source(self, raw):
+                    data = json.loads(raw) if isinstance(raw, str) else (raw or {})
+                    result = read_source(data.get('file', ''), data.get('line', 0)) if read_source else {}
+                    return json.dumps(result)
 
             self._api = Api()
             self.window = webview.create_window(

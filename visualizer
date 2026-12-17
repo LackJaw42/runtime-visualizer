@@ -85,22 +85,72 @@ class EventBuffer:
         return f'{meta_prefix[:-1]},"total":{end},"first":{first},"events":[{joined}]}}'
 
 
+def make_source_reader(root):
+    cache = {}
+
+    def read_source(rel_file, line):
+        if not rel_file or not isinstance(rel_file, str):
+            return {}
+        try:
+            line_no = int(line)
+        except (TypeError, ValueError):
+            return {}
+        if line_no <= 0:
+            return {}
+        lines = cache.get(rel_file)
+        if lines is None:
+            try:
+                target = (root / rel_file).resolve()
+                if not target.is_relative_to(root) or not target.is_file():
+                    cache[rel_file] = []
+                    return {}
+                lines = target.read_text(encoding='utf8', errors='replace').splitlines()
+                cache[rel_file] = lines
+            except OSError:
+                cache[rel_file] = []
+                return {}
+        if not lines:
+            return {}
+        start = max(1, line_no - 4)
+        stop = min(len(lines), line_no + 6)
+        snippet = [[i, lines[i - 1][:240]] for i in range(start, stop + 1)]
+        return {'lines': snippet, 'highlight': line_no}
+
+    return read_source
+
+
+def load_page():
+    html = (BASE/'index.html').read_bytes()
+    html = html.replace(b'/* graph.js */', (BASE/'graph.js').read_bytes())
+    flame = BASE/'flame.js'
+    if flame.exists():
+        html = html.replace(b'/* flame.js */', flame.read_bytes())
+    return html
+
+
 def main():
-    parser = argparse.ArgumentParser(description='Inspect a running program in a desktop window.')
+    parser = argparse.ArgumentParser(description='Inspect a running program or saved trace in a desktop window.')
     parser.add_argument('--no-ui', action='store_true', help='run without opening the desktop window (for recording)')
     parser.add_argument('--exit', action='store_true', help='close the window when the program exits')
     parser.add_argument('--record', type=Path, help='save the event stream as JSON lines')
     parser.add_argument('--root', type=Path, help='trace sources under this directory (default: entry directory)')
+    parser.add_argument('--max-depth', type=int, default=0, help='skip calls deeper than this depth')
+    parser.add_argument('--exclude', action='append', default=[], help='skip calls whose name or file matches this substring (repeatable)')
     parser.add_argument('program', type=Path)
     parser.add_argument('args', nargs=argparse.REMAINDER)
     opts = parser.parse_args()
+    if opts.max_depth < 0:
+        parser.error('--max-depth must be a non-negative integer')
     path = opts.program.resolve()
-    lang = 'Rust' if path.name == 'Cargo.toml' else LANG.get(path.suffix)
+    is_replay = path.suffix == '.jsonl'
+    lang = 'Recorded trace' if is_replay else ('Rust' if path.name == 'Cargo.toml' else LANG.get(path.suffix))
     if not lang or not path.is_file():
-        parser.error('expected an existing Python, JavaScript, TypeScript, Rust, C++, Go file or Cargo.toml')
+        parser.error('expected an existing Python, JavaScript, TypeScript, Rust, C++, Go file, Cargo.toml, or .jsonl trace')
     root = opts.root.resolve() if opts.root else path.parent
-    if not path.is_relative_to(root) or not root.is_dir():
+    if not is_replay and (not path.is_relative_to(root) or not root.is_dir()):
         parser.error('entry file must be inside --root')
+    if not root.is_dir():
+        parser.error('--root must be an existing directory')
     desktop_mode = not opts.no_ui
     target_python = os.environ.pop('RV_TARGET_PYTHON', sys.executable)
     if desktop_mode:
@@ -114,6 +164,8 @@ def main():
             if os.name == 'nt':
                 parser.error('Desktop mode requires pywebview (pip install pywebview).')
             parser.error('Desktop mode requires Python GI, GTK 3 and WebKitGTK 4.1 (or pywebview).')
+    if is_replay:
+        return replay_trace(parser, opts, path, root, desktop_mode, Desktop if desktop_mode else None)
     if path.suffix in native.LANG or path.name == 'Cargo.toml':
         with tempfile.TemporaryDirectory(prefix='visualizer-') as folder:
             try:
@@ -129,13 +181,50 @@ def main():
     return visualize(parser, opts, path, root, lang, [*cmd,str(path)], desktop_mode, Desktop if desktop_mode else None)
 
 
+def replay_trace(parser, opts, path, root, desktop_mode, Desktop):
+    raw_lines = [line for line in path.read_bytes().splitlines() if line.strip()]
+    events = EventBuffer(max(50000, len(raw_lines)))
+    events.extend_lines(raw_lines)
+    lock = threading.Lock()
+    color_store = colors.ColorStore(str(path))
+    info = dict(file=path.name, lang='Recorded trace', code=0, colors=color_store.state())
+    meta_json = [json.dumps(info, separators=(',', ':'))]
+    read_source = make_source_reader(root)
+
+    def update_colors(payload):
+        with lock:
+            state = color_store.update(payload)
+            info['colors'] = state
+            meta_json[0] = json.dumps(info, separators=(',', ':'))
+            return state
+
+    def snapshot(start):
+        with lock:
+            return events.snapshot_json(start, meta_json[0])
+
+    if not desktop_mode:
+        if opts.record:
+            opts.record.write_bytes(b'\n'.join(raw_lines) + (b'\n' if raw_lines else b''))
+        return 0
+    try:
+        desktop = Desktop(path.name, load_page(), snapshot, update_colors, read_source)
+    except RuntimeError as error:
+        parser.error(f'{error}. Use --no-ui to run without a window.')
+    try:
+        desktop.run(lambda: True, opts.exit)
+    except KeyboardInterrupt:
+        return 130
+    return 1 if desktop.failed_view else 0
+
+
 def visualize(parser, opts, path, root, lang, cmd, desktop_mode, Desktop):
     events = EventBuffer(50000)
     lock = threading.Lock()
     color_store = colors.ColorStore(str(path))
     info = dict(file=path.name, lang=lang, code=None, colors=color_store.state())
     meta_json = [json.dumps(info, separators=(',', ':'))]
-    page = (BASE/'index.html').read_bytes().replace(b'/* graph.js */', (BASE/'graph.js').read_bytes())
+    page = load_page()
+    read_source = make_source_reader(root)
 
     def refresh_meta():
         meta_json[0] = json.dumps(info, separators=(',', ':'))
@@ -153,12 +242,21 @@ def visualize(parser, opts, path, root, lang, cmd, desktop_mode, Desktop):
 
     if desktop_mode:
         try:
-            desktop = Desktop(path.name, page, snapshot, update_colors)
+            desktop = Desktop(path.name, page, snapshot, update_colors, read_source)
         except RuntimeError as error:
             parser.error(f'{error}. Use --no-ui to run without a window.')
     record = opts.record.open('xb', buffering=65536) if opts.record else None
     use_file = os.name == 'nt' or os.environ.get('RV_TRANSPORT') == 'file'
     env = dict(os.environ, RV_ROOT=str(root))
+    if opts.max_depth > 0:
+        env['RV_MAX_DEPTH'] = str(opts.max_depth)
+    else:
+        env.pop('RV_MAX_DEPTH', None)
+    excludes = [p.strip() for p in opts.exclude if p and p.strip()]
+    if excludes:
+        env['RV_EXCLUDE'] = '\n'.join(excludes)
+    else:
+        env.pop('RV_EXCLUDE', None)
     if lang in ('JavaScript', 'TypeScript') and Path('/usr/share/nodejs').is_dir():
         existing = env.get('NODE_PATH', '')
         parts = [p for p in existing.split(os.pathsep) if p]

@@ -1,6 +1,6 @@
-# Runtime Visualizer (v1.0.0)
+# Runtime Visualizer (v2.0.0)
 
-Runs a Python, JavaScript, TypeScript, Rust, C++, or Go program and displays its function calls, call graph, arguments, return values, and state changes in a local desktop window. You can assign colors to classes per program and edit the default colorscheme.
+Runs a Python, JavaScript, TypeScript, Rust, C++, or Go program (or opens a recorded `.jsonl` trace) and displays its call tree, call graph, flamegraph, source preview, arguments, return values, and state changes in a local desktop window. You can assign colors to classes and files per program and edit the default colorscheme.
 
 ## Screenshots
 
@@ -9,6 +9,9 @@ Runs a Python, JavaScript, TypeScript, Rust, C++, or Go program and displays its
 
 ### Graph view
 ![Graph view](docs/graph.png)
+
+### Flamegraph view
+![Flamegraph view](docs/flamegraph.png)
 
 ### Color settings
 ![Color settings](docs/colors.png)
@@ -21,8 +24,8 @@ Required:
 
 Optional (install only what you need):
 - JavaScript / TypeScript: Node.js 20.19+ and npm (`npm install` for Babel)
-- Rust: `rustc`, `gdb` (with Python support), `nm`
-- C++: `g++`, `gdb` (with Python support), `nm`
+- Rust: `rustc` / `cargo` (plus `gdb` with Python support and `nm` for standalone `.rs` files)
+- C++: `g++` (plus `gdb` with Python support and `nm` when not using `runtime_visualizer.hpp`)
 - Go: `go`
 
 ### Debian / Ubuntu
@@ -34,7 +37,7 @@ sudo apt install python3 python3-gi gir1.2-gtk-3.0 gir1.2-webkit2-4.1
 sudo apt install nodejs npm g++ gdb binutils golang-go
 ```
 
-For Rust, install `rustc` via [rustup](https://rustup.rs/).
+For Rust, install `rustc` and `cargo` via [rustup](https://rustup.rs/).
 
 ### Arch Linux
 
@@ -64,7 +67,7 @@ winget install GoLang.Go
 winget install MSYS2.MSYS2
 ```
 
-For C++ and Rust tracing on Windows, install `g++`, `gdb`, and `nm` in MSYS2 (`pacman -S mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-gdb mingw-w64-ucrt-x86_64-binutils`) and add `C:\msys64\ucrt64\bin` to `PATH`.
+For C++ and Rust GDB tracing on Windows, install `g++`, `gdb`, and `nm` in MSYS2 (`pacman -S mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-gdb mingw-w64-ucrt-x86_64-binutils`) and add `C:\msys64\ucrt64\bin` to `PATH`.
 
 ## Install
 
@@ -94,6 +97,7 @@ visualizer examples/checkout.rs
 visualizer examples/checkout.cpp
 visualizer examples/checkout.go
 visualizer path/to/Cargo.toml
+visualizer trace.jsonl
 ```
 
 Options go before the script; script arguments go after:
@@ -101,6 +105,7 @@ Options go before the script; script arguments go after:
 ```sh
 visualizer --root . src/main.py --arg value
 visualizer --exit examples/checkout.py
+visualizer --max-depth 8 --exclude helper examples/checkout.py
 visualizer --no-ui --record trace.jsonl examples/checkout.py
 ```
 
@@ -113,29 +118,38 @@ Add the crate to `Cargo.toml`:
 runtime-visualizer = { git = "https://github.com/LackJaw42/runtime-visualizer.git" }
 ```
 
-Use `trace_fn!`, `trace_method!`, `Span`, or `Visualizer` in Rust code (see `examples/cargo_checkout.rs`):
+Use `#[trace]` (or `trace_fn!`, `trace_method!`, `Span`, `Visualizer`) in Rust code (see `examples/cargo_checkout.rs`):
 
 ```rust
-use runtime_visualizer::{flush, trace_fn, trace_method};
+use runtime_visualizer::{flush, trace};
 
 struct Cart { total: i32 }
 impl Cart {
+    #[trace(Cart, total)]
     fn add(&mut self, price: i32) -> i32 {
-        trace_method!("Cart", "add", self, [total], (price), {
-            self.total += price;
-            self.total
-        })
+        self.total += price;
+        self.total
     }
 }
 
+#[trace]
 fn main() {
-    trace_fn!("main", { Cart { total: 0 }.add(12); });
+    Cart { total: 0 }.add(12);
     flush();
 }
 ```
 
-Run your Cargo project with:
+Run your Cargo project with `visualizer Cargo.toml`.
 
-```sh
-visualizer Cargo.toml
+## C++ header-only tracer
+
+Include `include/runtime_visualizer.hpp` to trace C++ at native speed without GDB (see `examples/header_checkout.cpp`):
+
+```cpp
+#include "runtime_visualizer.hpp"
+
+int subtotal(int price, int quantity) {
+    RV_TRACE_FN("subtotal", {{"price", rv::preview(price)}});
+    return __rv_span.set_result(price * quantity);
+}
 ```

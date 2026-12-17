@@ -20,10 +20,34 @@ var __rv = struct {
 	stacks    map[uint64][]int
 	start     time.Time
 	lastFlush time.Time
+	maxDepth  int
+	excludes  []string
+	cfgLoaded bool
 }{
 	stacks: make(map[uint64][]int),
 	line:   make([]byte, 0, 512),
 	start:  time.Now(),
+}
+
+func __rvLoadConfig() {
+	if __rv.cfgLoaded {
+		return
+	}
+	__rv.cfgLoaded = true
+	if raw := os.Getenv("RV_MAX_DEPTH"); raw != "" {
+		os.Unsetenv("RV_MAX_DEPTH")
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+			__rv.maxDepth = n
+		}
+	}
+	if raw := os.Getenv("RV_EXCLUDE"); raw != "" {
+		os.Unsetenv("RV_EXCLUDE")
+		for _, p := range strings.Split(raw, "\n") {
+			if p != "" {
+				__rv.excludes = append(__rv.excludes, p)
+			}
+		}
+	}
 }
 
 func __rvInitWriter() bool {
@@ -169,11 +193,25 @@ func __rvSnapshot(args map[string]interface{}) map[string]string {
 
 func __rvEnter(name, kind, file string, line int, args map[string]interface{}, results func() []interface{}) func() {
 	gid := __rvGoroutineID()
+	__rv.Lock()
+	__rvLoadConfig()
+	stack := __rv.stacks[gid]
+	if __rv.maxDepth > 0 && len(stack)+1 > __rv.maxDepth {
+		__rv.Unlock()
+		return func() {}
+	}
+	for _, pat := range __rv.excludes {
+		if strings.Contains(name, pat) || strings.Contains(file, pat) {
+			__rv.Unlock()
+			return func() {}
+		}
+	}
+	__rv.Unlock()
 	before := __rvSnapshot(args)
 	__rv.Lock()
 	__rv.seq++
 	id := __rv.seq
-	stack := __rv.stacks[gid]
+	stack = __rv.stacks[gid]
 	parent := 0
 	if len(stack) > 0 {
 		parent = stack[len(stack)-1]

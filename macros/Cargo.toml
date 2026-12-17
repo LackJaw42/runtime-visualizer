@@ -1,0 +1,11 @@
+[package]
+name = "runtime-visualizer-macros"
+version = "2.0.0"
+edition = "2021"
+description = "Procedural #[trace] macro for runtime-visualizer"
+repository = "https://github.com/LackJaw42/runtime-visualizer"
+
+[lib]
+proc-macro = true
+
+[dependencies]

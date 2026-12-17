@@ -20,6 +20,8 @@ use std::time::{Duration, Instant};
 #[cfg(unix)]
 use std::os::unix::io::FromRawFd;
 
+pub use runtime_visualizer_macros::trace;
+
 /// Classification of a traced call, matching the Runtime Visualizer UI badges.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CallKind {
@@ -46,18 +48,41 @@ struct SinkState {
     last_flush: Instant,
     buffered: usize,
     buf: Vec<u8>,
+    max_depth: usize,
+    excludes: Vec<String>,
 }
 
 impl SinkState {
     fn new(file: Option<File>) -> Self {
         let now = Instant::now();
+        let max_depth = env::var("RV_MAX_DEPTH")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(0);
+        let excludes = env::var("RV_EXCLUDE")
+            .ok()
+            .map(|s| {
+                s.lines()
+                    .filter(|l| !l.is_empty())
+                    .map(ToOwned::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
         Self {
             writer: file.map(|f| BufWriter::with_capacity(65536, f)),
             start: now,
             last_flush: now,
             buffered: 0,
             buf: Vec::with_capacity(512),
+            max_depth,
+            excludes,
         }
+    }
+
+    fn is_excluded(&self, name: &str, file: &str) -> bool {
+        self.excludes
+            .iter()
+            .any(|p| name.contains(p.as_str()) || file.contains(p.as_str()))
     }
 
     fn set_file(&mut self, file: File) {
@@ -185,6 +210,7 @@ pub struct Span {
     result: Option<String>,
     error: bool,
     finished: bool,
+    skipped: bool,
 }
 
 impl Span {
@@ -196,6 +222,25 @@ impl Span {
         line: u32,
         args: BTreeMap<String, String>,
     ) -> Self {
+        let norm_file = file.replace('\\', "/");
+        let cur_depth = CALL_STACK.with(|s| s.borrow().len());
+        {
+            let state = sink().lock().unwrap_or_else(|e| e.into_inner());
+            if (state.max_depth > 0 && cur_depth + 1 > state.max_depth)
+                || (!state.excludes.is_empty() && state.is_excluded(name, &norm_file))
+            {
+                return Self {
+                    id: 0,
+                    before: BTreeMap::new(),
+                    after: BTreeMap::new(),
+                    result: None,
+                    error: false,
+                    finished: true,
+                    skipped: true,
+                };
+            }
+        }
+
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let parent = CALL_STACK.with(|stack| {
             let mut s = stack.borrow_mut();
@@ -204,7 +249,6 @@ impl Span {
             p
         });
 
-        let norm_file = file.replace('\\', "/");
         {
             let mut state = sink().lock().unwrap_or_else(|e| e.into_inner());
             let t = state.start.elapsed().as_micros();
@@ -236,23 +280,30 @@ impl Span {
             result: None,
             error: false,
             finished: false,
+            skipped: false,
         }
     }
 
     /// Records the post-call value of a tracked field so state diffs are emitted on exit.
     pub fn record_after(&mut self, field: impl Into<String>, value: String) {
-        self.after.insert(field.into(), value);
+        if !self.skipped {
+            self.after.insert(field.into(), value);
+        }
     }
 
     /// Sets the return value preview for this call.
     pub fn set_result<T: Debug>(&mut self, value: &T) {
-        self.result = Some(preview(value));
+        if !self.skipped {
+            self.result = Some(preview(value));
+        }
     }
 
     /// Marks this call as having failed with an error message.
     pub fn set_error(&mut self, message: impl Into<String>) {
-        self.error = true;
-        self.result = Some(message.into());
+        if !self.skipped {
+            self.error = true;
+            self.result = Some(message.into());
+        }
     }
 
     fn emit_exit(&mut self) {

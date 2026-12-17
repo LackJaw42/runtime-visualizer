@@ -1,32 +1,41 @@
-const canvas=$('canvas')
-let graphMode=false, autoFit=true, zoom=1, offsetX=0, offsetY=0, bounds=[1,1]
+const canvas=$('canvas'), graphCv=$('graphCanvas')
+const CANVAS_THRESHOLD=500
+let viewMode='tree', graphMode=false, canvasMode=false, autoFit=true, zoom=1, offsetX=0, offsetY=0, bounds=[1,1]
 let origin=[0,0], layoutKey='', points=new Map(), currentGraph
 let drag=null, occurrences=[], occurrenceIndex=-1
 let graphCacheKey='', renderedKey='', lastFocus=null, vertexEls=new Map(), edgeElsByVertex=new Map()
-function switchView(graph){
-  graphMode=graph
-  $('graph').hidden=!graph
-  $('columns').hidden=$('tree').hidden=graph
-  $('treeView').setAttribute('aria-pressed',String(!graph))
-  $('graphView').setAttribute('aria-pressed',String(graph))
+function switchView(mode){
+  if(mode===true)mode='graph'
+  if(mode===false)mode='tree'
+  viewMode=mode
+  graphMode=mode==='graph'
+  $('graph').hidden=mode!=='graph'
+  $('flame').hidden=mode!=='flame'
+  $('columns').hidden=$('tree').hidden=mode!=='tree'
+  $('treeView').setAttribute('aria-pressed',String(mode==='tree'))
+  $('graphView').setAttribute('aria-pressed',String(mode==='graph'))
+  $('flameView').setAttribute('aria-pressed',String(mode==='flame'))
   $('occurrence').hidden=true
   refresh(true)
 }
-$('treeView').onclick=()=>switchView(false)
-$('graphView').onclick=()=>switchView(true)
+$('treeView').onclick=()=>switchView('tree')
+$('graphView').onclick=()=>switchView('graph')
+$('flameView').onclick=()=>switchView('flame')
 
+function graphHost(){return $('graph')}
 function placeGraph(){
+  if(canvasMode&&currentGraph){paintCanvasGraph(currentGraph);return}
   $('scene')?.setAttribute('transform','translate('+offsetX+' '+offsetY+') scale('+zoom+')')
 }
 function fitGraph(){
   autoFit=true
-  const {clientWidth:w,clientHeight:h}=canvas
+  const {clientWidth:w,clientHeight:h}=graphHost()
   zoom=Math.min(1.25,w/bounds[0],Math.max(1,h-70)/bounds[1])
   offsetX=(w-bounds[0]*zoom)/2-origin[0]*zoom
   offsetY=24+(h-70-bounds[1]*zoom)/2-origin[1]*zoom
   placeGraph()
 }
-function scaleGraph(factor,x=canvas.clientWidth/2,y=canvas.clientHeight/2){
+function scaleGraph(factor,x=graphHost().clientWidth/2,y=graphHost().clientHeight/2){
   autoFit=false
   const next=Math.min(4,Math.max(.00001,zoom*factor))
   offsetX=x-(x-offsetX)*next/zoom
@@ -37,10 +46,23 @@ function scaleGraph(factor,x=canvas.clientWidth/2,y=canvas.clientHeight/2){
 $('fit').onclick=fitGraph
 $('in').onclick=()=>scaleGraph(1.3)
 $('out').onclick=()=>scaleGraph(1/1.3)
-canvas.onwheel=e=>{
+function onGraphWheel(e){
   e.preventDefault()
-  const r=canvas.getBoundingClientRect()
+  const r=graphHost().getBoundingClientRect()
   scaleGraph(e.deltaY>0?.88:1.14,e.clientX-r.left,e.clientY-r.top)
+}
+canvas.onwheel=onGraphWheel
+graphCv.onwheel=onGraphWheel
+function hitCanvasVertex(clientX,clientY){
+  if(!currentGraph)return null
+  const r=graphCv.getBoundingClientRect()
+  const wx=(clientX-r.left-offsetX)/zoom, wy=(clientY-r.top-offsetY)/zoom
+  const rr=26*26
+  for(let i=currentGraph.vertices.length-1;i>=0;i--){
+    const v=currentGraph.vertices[i], dx=wx-v.point.x, dy=wy-v.point.y
+    if(dx*dx+dy*dy<=rr)return v
+  }
+  return null
 }
 canvas.onpointerdown=e=>{
   if(e.button!==0)return
@@ -49,7 +71,14 @@ canvas.onpointerdown=e=>{
   if(point)Object.assign(drag,{point,px:point.x,py:point.y})
   canvas.setPointerCapture(e.pointerId)
 }
-canvas.onpointermove=e=>{
+graphCv.onpointerdown=e=>{
+  if(e.button!==0)return
+  const v=hitCanvasVertex(e.clientX,e.clientY)
+  drag={x:e.clientX,y:e.clientY,left:offsetX,top:offsetY,id:v?String(v.ids.at(-1)):undefined}
+  if(v)Object.assign(drag,{point:v.point,px:v.point.x,py:v.point.y})
+  graphCv.setPointerCapture(e.pointerId)
+}
+function onGraphMove(e){
   if(!drag)return
   const dx=e.clientX-drag.x,dy=e.clientY-drag.y
   if(Math.abs(dx)+Math.abs(dy)<4&&!drag.moved)return
@@ -58,12 +87,15 @@ canvas.onpointermove=e=>{
     drag.point.x=drag.px+dx/zoom
     drag.point.y=drag.py+dy/zoom
     drag.point.fixed=true
-    renderNetwork(currentGraph,true)
+    if(canvasMode)paintCanvasGraph(currentGraph)
+    else renderNetwork(currentGraph,true)
     return
   }
   offsetX=drag.left+dx;offsetY=drag.top+dy
   placeGraph()
 }
+canvas.onpointermove=onGraphMove
+graphCv.onpointermove=onGraphMove
 function inspectCall(id){
   if(!nodes.has(id))return
   selected=id;following=false
@@ -71,11 +103,13 @@ function inspectCall(id){
   const box=$('detail')
   if(box.scrollTop)box.scrollTop=0
 }
-canvas.onpointerup=()=>{
+function onGraphUp(){
   if(drag?.id&&!drag.moved)inspectCall(Number(drag.id))
   drag=null
 }
-canvas.onpointercancel=()=>{drag=null}
+canvas.onpointerup=onGraphUp
+graphCv.onpointerup=onGraphUp
+canvas.onpointercancel=graphCv.onpointercancel=()=>{drag=null}
 canvas.onkeydown=e=>{
   if(e.key==='Enter'||e.key===' '){
     e.preventDefault()
@@ -96,10 +130,11 @@ function drawGraph(query){
     $('ordinal').textContent=(occurrenceIndex+1)+' / '+occurrences.length
     $('earlier').disabled=occurrenceIndex<=0
     $('later').disabled=occurrenceIndex>=occurrences.length-1
-    if(renderedKey===cacheKey&&$('scene')){
+    if(renderedKey===cacheKey&&(canvasMode||$('scene'))){
       currentGraph.focus=focus
       if(focus!==lastFocus){
-        updateGraphFocus(lastFocus,focus)
+        if(canvasMode)paintCanvasGraph(currentGraph)
+        else updateGraphFocus(lastFocus,focus)
         lastFocus=focus
       }
       return
@@ -149,6 +184,9 @@ function drawGraph(query){
     graphCacheKey=renderedKey=''
     lastFocus=null
     currentGraph=null
+    canvasMode=false
+    canvas.hidden=false; graphCv.hidden=true
+    $('colorLegend').hidden=true
     canvas.innerHTML='<text x="50%" y="50%" text-anchor="middle">'+(events.length?'At the beginning of the trace':done?'No calls recorded':'Waiting for calls…')+'</text>'
     return
   }
@@ -353,7 +391,7 @@ function placeLabels(vertices,routes){
 function styleVertexEl(el,g,chosen){
   if(!el)return
   el.setAttribute('class',chosen?'chosen':'')
-  const cc=classColor(g)
+  const cc=nodeColor(g)
   const circle=el.querySelector('circle.vertex')
   if(circle){
     circle.setAttribute('fill',cc||(chosen?'var(--yellow)':g.kind==='method'?'var(--pine)':'var(--slate)'))
@@ -395,7 +433,128 @@ function updateGraphFocus(prev,next){
   }
 }
 
+function updateColorLegend(vertices){
+  const el=$('colorLegend')
+  if(!el)return
+  const items=new Map()
+  for(const g of vertices){
+    const cls=classOf(g)
+    if(cls&&colorState.classes[cls])items.set('class:'+cls,[cls,colorState.classes[cls]])
+    else if(g.file&&colorState.files?.[g.file])items.set('file:'+g.file,[g.file,colorState.files[g.file]])
+  }
+  if(!items.size){el.hidden=true;return}
+  el.hidden=false
+  el.innerHTML=[...items.values()].slice(0,12).map(([label,color])=>
+    '<span class="legend-item"><i style="background:'+color+'"></i>'+esc(label)+'</span>'
+  ).join('')
+}
+
+function paintCanvasGraph({vertices,edges,focus}){
+  const host=graphHost()
+  const w=host.clientWidth||800, h=host.clientHeight||500
+  const dpr=window.devicePixelRatio||1
+  if(graphCv.width!==Math.round(w*dpr)||graphCv.height!==Math.round(h*dpr)){
+    graphCv.width=Math.round(w*dpr); graphCv.height=Math.round(h*dpr)
+  }
+  const ctx=graphCv.getContext('2d')
+  ctx.setTransform(dpr,0,0,dpr,0,0)
+  ctx.clearRect(0,0,w,h)
+  const cs=getComputedStyle(document.documentElement)
+  const yellow=cs.getPropertyValue('--yellow').trim()||'#f4ce14'
+  const pine=cs.getPropertyValue('--pine').trim()||'#495e57'
+  const slate=cs.getPropertyValue('--slate').trim()||'#45474b'
+  const paper=cs.getPropertyValue('--paper').trim()||'#f5f7f8'
+  const dim=cs.getPropertyValue('--dim').trim()||'#bbc4c1'
+  const bg=cs.getPropertyValue('--bg').trim()||'#191b1b'
+
+  ctx.save()
+  ctx.translate(offsetX,offsetY)
+  ctx.scale(zoom,zoom)
+
+  // Draw edges
+  for(const {from:a,to:b,count,active} of edges.values()){
+    const hot=active||a===focus||b===focus
+    ctx.globalAlpha=a.match||b.match?1:.12
+    ctx.strokeStyle=hot?yellow:dim
+    ctx.lineWidth=hot?2.9:2
+    ctx.beginPath()
+    if(a===b){
+      ctx.arc(a.point.x,a.point.y-36,22,0,Math.PI*2)
+    }else{
+      const dx=b.point.x-a.point.x, dy=b.point.y-a.point.y, d=Math.hypot(dx,dy)||1
+      const sx=a.point.x+26*dx/d, sy=a.point.y+26*dy/d
+      const tx=b.point.x-30*dx/d, ty=b.point.y-30*dy/d
+      ctx.moveTo(sx,sy); ctx.lineTo(tx,ty)
+      ctx.stroke()
+      // Arrowhead
+      const ang=Math.atan2(ty-sy,tx-sx)
+      ctx.fillStyle=hot?yellow:dim
+      ctx.beginPath()
+      ctx.moveTo(tx,ty)
+      ctx.lineTo(tx-11*Math.cos(ang-.4),ty-11*Math.sin(ang-.4))
+      ctx.lineTo(tx-11*Math.cos(ang+.4),ty-11*Math.sin(ang+.4))
+      ctx.closePath()
+      ctx.fill()
+      continue
+    }
+    ctx.stroke()
+  }
+
+  // Draw vertices
+  const showLabels=zoom>=.35
+  ctx.textAlign='center'
+  for(const g of vertices){
+    const {x,y}=g.point, chosen=focus===g, cc=nodeColor(g)
+    ctx.globalAlpha=g.match?1:.18
+    if(chosen||g.active){
+      ctx.beginPath()
+      ctx.arc(x,y,30,0,Math.PI*2)
+      ctx.strokeStyle=yellow
+      ctx.lineWidth=chosen?2.4:1.5
+      ctx.stroke()
+    }
+    ctx.beginPath()
+    ctx.arc(x,y,24,0,Math.PI*2)
+    ctx.fillStyle=cc||(chosen?yellow:g.kind==='method'?pine:slate)
+    ctx.fill()
+    ctx.strokeStyle=chosen||g.active?yellow:paper
+    ctx.lineWidth=chosen&&cc?3:2
+    ctx.stroke()
+
+    const symbol=g.errors?'!':({module:'◇',method:'M',class:'C'})[g.kind]||'ƒ'
+    ctx.fillStyle=cc?contrast(cc):(chosen?bg:paper)
+    ctx.font='600 20px SFMono-Regular,Consolas,monospace'
+    ctx.fillText(symbol,x,y+7)
+
+    if(showLabels||chosen){
+      ctx.font='600 13px SFMono-Regular,Consolas,monospace'
+      ctx.fillStyle=chosen?yellow:paper
+      ctx.fillText(g.label,x,y+44)
+    }
+  }
+  ctx.restore()
+}
+
 function renderNetwork({vertices,edges,focus}){
+  updateColorLegend(vertices)
+  canvasMode=vertices.length>CANVAS_THRESHOLD
+  canvas.hidden=canvasMode
+  graphCv.hidden=!canvasMode
+  if(canvasMode){
+    let left=Infinity,top=Infinity,right=-Infinity,bottom=-Infinity
+    for(const g of vertices){
+      g.label=g.name.length>20?g.name.slice(0,7)+'…'+g.name.slice(-12):g.name
+      const {x,y}=g.point
+      left=Math.min(left,x-95);right=Math.max(right,x+95)
+      top=Math.min(top,y-50);bottom=Math.max(bottom,y+70)
+    }
+    origin=[left,top]
+    bounds=[Math.max(1,right-left),Math.max(1,bottom-top)]
+    $('network').textContent=vertices.length+' vertices · '+edges.size+' edges (Canvas)'
+    if(autoFit)fitGraph()
+    else paintCanvasGraph({vertices,edges,focus})
+    return
+  }
   let left=Infinity,top=Infinity,right=-Infinity,bottom=-Infinity
   const parts=['<defs>']
   for(const [id,color] of [['normal','var(--dim)'],['highlight','var(--yellow)']]){
@@ -435,7 +594,7 @@ function renderNetwork({vertices,edges,focus}){
     }
     left=Math.min(left,x-95);right=Math.max(right,x+95)
     top=Math.min(top,y-(loop?98:46));bottom=Math.max(bottom,y+82)
-    const chosen=focus===g, cc=classColor(g)
+    const chosen=focus===g, cc=nodeColor(g)
     const symbol=g.errors?'!':({module:'◇',method:'M',class:'C'})[g.kind]||'ƒ'
     const fill=cc||(chosen?'var(--yellow)':g.kind==='method'?'var(--pine)':'var(--slate)')
     const stroke=chosen||g.active?'var(--yellow)':'var(--paper)'
