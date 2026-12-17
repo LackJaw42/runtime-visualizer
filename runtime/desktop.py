@@ -7,10 +7,11 @@ import time
 
 try:
     import gi
+    gi.require_version('Gdk', '3.0')
     gi.require_version('Gtk', '3.0')
     gi.require_version('WebKit2', '4.1')
     gi.require_version('JavaScriptCore', '4.1')
-    from gi.repository import GLib, Gtk, JavaScriptCore, WebKit2
+    from gi.repository import Gdk, Gio, GLib, Gtk, JavaScriptCore, WebKit2
     _BACKEND = 'gtk'
 except (ImportError, ValueError):
     try:
@@ -33,11 +34,18 @@ if _BACKEND == 'gtk':
             self.window.set_icon_name('utilities-system-monitor')
             self.window.connect('destroy', self.closed)
             self.view = WebKit2.WebView.new_with_context(WebKit2.WebContext.new_ephemeral())
+            self.view.set_background_color(Gdk.RGBA(0.098, 0.106, 0.106, 1.0))
             self.view.get_settings().set_enable_write_console_messages_to_stdout(False)
             self.view.connect('web-process-terminated', self.failed)
+            self.view.connect('decide-policy', self.on_policy)
+            self.view.connect('context-menu', self.on_context_menu)
+            self.window.connect('key-press-event', self.on_key_press)
             self.window.add(self.view)
             self.interrupted = False
             self.failed_view = False
+            self._html = page.decode('utf8')
+            self._reload_action = Gio.SimpleAction.new('reload-trace', None)
+            self._reload_action.connect('activate', lambda *_: self.reload())
 
             def request(manager, message, reply):
                 payload = snapshot(message.to_int32())
@@ -67,7 +75,45 @@ if _BACKEND == 'gtk':
             manager.register_script_message_handler_with_reply('colors', None)
             manager.connect('script-message-with-reply-received::source', fetch_source)
             manager.register_script_message_handler_with_reply('source', None)
-            self.view.load_html(page.decode('utf8'), None)
+            self.reload()
+
+        def reload(self):
+            self.view.load_html(self._html, None)
+            return False
+
+        def on_policy(self, view, decision, decision_type):
+            if decision_type == WebKit2.PolicyDecisionType.NAVIGATION_ACTION:
+                nav = decision.get_navigation_action()
+                if nav.get_navigation_type() == WebKit2.NavigationType.RELOAD:
+                    decision.ignore()
+                    GLib.idle_add(self.reload)
+                    return True
+            return False
+
+        def on_context_menu(self, view, menu, event, hit_test):
+            skip = {
+                WebKit2.ContextMenuAction.GO_BACK,
+                WebKit2.ContextMenuAction.GO_FORWARD,
+                WebKit2.ContextMenuAction.STOP,
+            }
+            items = list(menu.get_items())
+            for item in items:
+                action = item.get_stock_action()
+                if action in skip:
+                    menu.remove(item)
+                elif action == WebKit2.ContextMenuAction.RELOAD:
+                    menu.remove(item)
+                    menu.prepend(WebKit2.ContextMenuItem.new_from_gaction(
+                        self._reload_action, 'Reload', None
+                    ))
+            return False
+
+        def on_key_press(self, window, event):
+            ctrl = bool(event.state & Gdk.ModifierType.CONTROL_MASK)
+            if event.keyval == Gdk.KEY_F5 or (ctrl and event.keyval in (Gdk.KEY_r, Gdk.KEY_R)):
+                self.reload()
+                return True
+            return False
 
         def failed(self, view, reason):
             self.failed_view = True

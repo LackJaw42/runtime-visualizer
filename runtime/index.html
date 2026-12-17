@@ -194,7 +194,7 @@ footer{padding:8px;margin:8px 3%;gap:4px}button{padding:6px 8px}
 const $=id=>document.getElementById(id)
 const esc=s=>String(s).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;')
 const fmt=t=>t<1000?t+' µs':t<1e6?(t/1000).toFixed(1)+' ms':(t/1e6).toFixed(2)+' s'
-let events=[],base=0,pos=0,done=false,live=true,playing=false,following=true,selected=0,latest=0
+let events=[],base=0,pos=0,done=false,live=true,playing=false,following=true,selected=0,latest=0,pollTimer=0
 let roots=[],nodes=new Map(),closed=new Set(),visible=[],running=new Set(),changes=0,errors=0,stamp=0
 let treeVersion=0,foldVersion=0,colorVersion=0,lastVisibleKey=''
 const SCHEME_META=[['bg','Background','--bg'],['panel','Panel','--panel'],['accent','Accent','--yellow'],['method','Method','--pine'],['border','Border','--slate'],['text','Text','--paper'],['dim','Muted text','--dim']]
@@ -518,7 +518,14 @@ $('resetScheme').onclick=()=>{
   refresh()
   persistColors({scheme:null})
 }
-window.onkeydown=e=>{if(e.key==='Escape'&&!$('colorModal').hidden)$('colorModal').hidden=true}
+window.onkeydown=e=>{
+  if(e.key==='Escape'&&!$('colorModal').hidden){$('colorModal').hidden=true;return}
+  if(e.key==='F5'||((e.ctrlKey||e.metaKey)&&(e.key==='r'||e.key==='R'))){
+    e.preventDefault()
+    base=0;events=[];done=false;live=true;following=true;playing=false;selected=0;latest=0
+    move(0);poll()
+  }
+}
 $('filter').oninput=()=>{$('tree').scrollTop=0;refresh()}
 $('follow').onclick=()=>{following=!following;move(pos)}
 function seek(target){playing=live=false;following=true;move(target)}
@@ -538,6 +545,7 @@ setInterval(()=>{
   }else if(live&&!done&&running.size){rows();details()}
 },300)
 async function poll(){
+  clearTimeout(pollTimer)
   let delay=100
   try{
     const cursor=base+events.length
@@ -564,7 +572,7 @@ async function poll(){
     if(done)return
     if(!caught)delay=0
   }catch(e){$('status').textContent='Disconnected';delay=1200}
-  setTimeout(poll,delay)
+  pollTimer=setTimeout(poll,delay)
 }
 poll()
 </script>
