@@ -2,6 +2,8 @@
 
 Runs a Python, JavaScript, TypeScript, Rust, C++, or Go program (or opens a recorded `.jsonl` trace) and displays its call tree, call graph, flamegraph, source preview, arguments, return values, and state changes in a local desktop window. You can assign colors to classes and files per program and edit the default colorscheme.
 
+In the age of AI where no one cares about code anymore at least see your code visually.
+
 ## Screenshots
 
 ### Tree view
